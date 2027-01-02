@@ -129,8 +129,48 @@ def test_create_sends_agent_false(provider: TangleSandboxProvider) -> None:
     bodies = [sandbox["body"] for sandbox in provider._fake_api.sandboxes.values()]  # type: ignore[attr-defined]
     assert bodies
     assert bodies[0]["agent"] is False
+    assert "privilege" not in bodies[0]
     assert bodies[0]["name"].startswith("deerflow-tangle-")
     assert ("POST", "/v1/sandboxes") in provider._fake_api.requests  # type: ignore[attr-defined]
+
+
+def test_untimed_and_long_commands_use_process_spawn(provider: TangleSandboxProvider) -> None:
+    sandbox_id = provider.acquire("thread-6", user_id="user-1")
+    sandbox = provider.get(sandbox_id)
+    assert sandbox is not None
+    api = provider._fake_api  # type: ignore[attr-defined]
+    api.spawn_bodies.clear()
+
+    untimed = sandbox.execute_command("printf 'untimed\\n'")
+    assert untimed.exit_code == 0
+    assert "untimed" in str(untimed)
+    assert api.spawn_bodies[-1]["blocking"] is False
+
+    api.spawn_bodies.clear()
+    long_command = sandbox.execute_command("printf 'long\\n'", timeout=601)
+    assert long_command.exit_code == 0
+    assert "long" in str(long_command)
+    assert api.spawn_bodies[-1]["blocking"] is False
+    assert api.spawn_bodies[-1]["timeoutMs"] == 601_000
+
+    api.spawn_bodies.clear()
+    short = sandbox.execute_command("printf 'short\\n'", timeout=30)
+    assert short.exit_code == 0
+    assert api.spawn_bodies[-1].get("blocking", True) is True
+    assert api.spawn_bodies[-1]["timeoutMs"] == 30_000
+
+
+def test_user_data_paths_are_remapped_before_fs_calls(provider: TangleSandboxProvider) -> None:
+    sandbox_id = provider.acquire("thread-7", user_id="user-1")
+    sandbox = provider.get(sandbox_id)
+    assert sandbox is not None
+    sandbox.write_file("/mnt/user-data/workspace/mapped.txt", "under home\n")
+    assert sandbox.read_file("/mnt/user-data/workspace/mapped.txt") == "under home\n"
+    remote = sandbox._box  # type: ignore[attr-defined]
+    with pytest.raises(Exception):
+        remote.fs.stat("/mnt/user-data/workspace/mapped.txt")
+    info = remote.fs.stat("/home/agent/workspace/mapped.txt")
+    assert info.is_file
 
 
 def test_shutdown_deletes_remote_sandbox(provider: TangleSandboxProvider) -> None:

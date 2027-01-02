@@ -6,14 +6,17 @@ independent packages and to load through `sandbox.use: "pkg.mod:Class"`.
 This package follows that rule. It is not added under `deerflow/community/`.
 
 The adapter implements DeerFlow's `Sandbox` and `SandboxProvider` contracts
-and calls the published Python SDK `tangle-sandbox`. It uses these documented
-operations only:
+and calls the published Python SDK `tangle-sandbox` 0.2.1. It uses these
+documented operations only:
 
 - `POST /v1/sandboxes` through `Sandbox.create`, with `agent=False`
-- `SandboxInstance.exec`, which runs `bash` through `POST /v1/sandboxes/{id}/runtime/process/spawn`
-- `read` / `write` for UTF-8 text
-- `box.fs.stat`, `mkdir`, `upload_data`, and `download` for bytes
+- `SandboxInstance.exec` for commands whose wait is at most 600 seconds
+- `box.process.spawn`, `logs`, and `wait` for untimed commands and for waits longer than 600 seconds
+- `box.fs.stat`, `mkdir`, `upload_data`, and `download` for bytes, on paths under `/home/agent`
 - `DELETE /v1/sandboxes/{id}` through `SandboxInstance.delete`
+
+`CreateSandboxOptions` in 0.2.1 has no `privilege` field, so the provider does
+not send one.
 
 Directory listing, `glob`, and `grep` run DeerFlow's shared remote `find` and
 `grep` scripts through `exec`.
@@ -51,9 +54,10 @@ sandbox:
 agent. DeerFlow keeps its own agent loop.
 
 `/mnt/user-data` is stored under `home_dir` (default `/home/agent`). Skills
-are stored under `{home_dir}/skills`. Bootstrap tries to symlink
-`/mnt/user-data` and `/mnt/skills` so shell commands can use those paths.
-The file APIs remap both prefixes even when the symlink cannot be created.
+are stored under `{home_dir}/skills`. `tangle-sandbox` 0.2.1 file calls accept
+paths under `/home/agent` only, so the provider remaps `/mnt/user-data` and
+`/mnt/skills` before every `fs` call. Bootstrap also tries to symlink those
+prefixes so shell commands can use them.
 
 A new sandbox restores the thread's Gateway files and uploads the skill
 projection. Release copies `/mnt/user-data/outputs` back to thread storage
@@ -65,8 +69,12 @@ and parks the sandbox in a process-local warm pool.
   `max_bytes` argument. The provider checks `fs.stat` first and checks the
   returned length again. A file that grows between those checks can still be
   read in full.
-- `TODO`: command cancellation is not wired. The Python `exec` API waits for
-  the command and does not document a cancel call on that helper.
+- `TODO`: command cancellation is not wired for `box.exec`. A command sent
+  through `box.process.spawn` can be killed if the wait fails, and DeerFlow
+  still has no cancel hook on `execute_command`.
+- Python `box.exec` waits at most 600 seconds. Untimed commands and waits
+  longer than 600 seconds use `box.process.spawn`.
+- `CreateSandboxOptions` in `tangle-sandbox` 0.2.1 has no `privilege` field.
 - `TODO`: cross-process orphan recovery is not implemented. A Gateway restart
   does not reattach sandboxes left by the previous process.
 - `TODO`: Tangle snapshots, fleets, stop/resume, and egress policy are

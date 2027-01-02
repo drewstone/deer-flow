@@ -248,6 +248,8 @@ class TangleSandboxProvider(WarmPoolLifecycleMixin[TangleSandbox], SandboxProvid
             create_kwargs["max_lifetime_seconds"] = int(lifetime)
         if self._config["max_spend_usd"] is not None:
             create_kwargs["max_spend_usd"] = float(self._config["max_spend_usd"])
+        # tangle-sandbox 0.2.1 CreateSandboxOptions has no privilege field.
+        # Do not pass options["privilege"]; create() would reject the keyword.
 
         box = self._get_client().create(**create_kwargs)
         sandbox = TangleSandbox(

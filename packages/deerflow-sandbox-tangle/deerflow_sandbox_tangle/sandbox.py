@@ -36,6 +36,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TANGLE_HOME_DIR = "/home/agent"
 DEFAULT_COMMAND_TIMEOUT = 600.0
+# tangle-sandbox 0.2.1: Python box.exec waits at most 600s. Longer or untimed
+# commands use box.process.spawn, then logs() and wait().
+EXEC_WAIT_LIMIT_SECONDS = 600.0
 _HELPER_TIMEOUT_SECONDS = 120.0
 
 
@@ -116,6 +119,19 @@ class TangleSandbox(Sandbox):
             return f"{self._skills_path}/{tail}".rstrip("/") if tail else self._skills_path
         return normalized
 
+    def _fs_path(self, path: str) -> str:
+        """Map a DeerFlow path onto a path the 0.2.1 file API accepts.
+
+        ``box.fs`` calls are limited to ``/home/agent``. ``/mnt/user-data`` and
+        ``/mnt/skills`` are rewritten under that home. A path that is still
+        outside ``/home/agent`` after remapping is refused here instead of
+        being sent to the file API.
+        """
+        resolved = self._resolve_path(path)
+        if resolved == DEFAULT_TANGLE_HOME_DIR or resolved.startswith(f"{DEFAULT_TANGLE_HOME_DIR}/"):
+            return resolved
+        raise PermissionError(f"Access denied: Tangle file APIs only accept paths under '{DEFAULT_TANGLE_HOME_DIR}': '{path}'")
+
     def _virtual_path(self, resolved: str) -> str:
         if resolved == self._home_dir:
             return VIRTUAL_PATH_PREFIX
@@ -139,8 +155,30 @@ class TangleSandbox(Sandbox):
     def _exec(self, command: str, *, env: dict[str, str] | None = None, timeout: float | None = None) -> Any:
         box = self._require_open()
         timeout_s = self._command_timeout if timeout is None else timeout
-        timeout_ms = max(1, int(timeout_s * 1000))
+        if timeout is None or timeout_s > EXEC_WAIT_LIMIT_SECONDS:
+            return self._exec_via_process(box, command, env=env, timeout_s=None if timeout is None else timeout_s)
+        timeout_ms = max(1, min(int(timeout_s * 1000), int(EXEC_WAIT_LIMIT_SECONDS * 1000)))
         return box.exec(command, env=env, timeout_ms=timeout_ms)
+
+    def _exec_via_process(self, box: Any, command: str, *, env: dict[str, str] | None, timeout_s: float | None) -> Any:
+        timeout_ms = None if timeout_s is None else max(1, int(timeout_s * 1000))
+        process = box.process.spawn(command, env=env, timeout_ms=timeout_ms)
+        stdout_parts: list[str] = []
+        stderr_parts: list[str] = []
+        try:
+            for entry in process.logs():
+                if entry.type == "stdout":
+                    stdout_parts.append(entry.data)
+                elif entry.type == "stderr":
+                    stderr_parts.append(entry.data)
+            exit_code = process.wait()
+        except Exception:
+            try:
+                process.kill("SIGKILL", tree=True)
+            except Exception:
+                logger.warning("Could not kill Tangle process %s after a failed wait", process.pid, exc_info=True)
+            raise
+        return _ProcessResult(exit_code=int(exit_code), stdout="".join(stdout_parts), stderr="".join(stderr_parts))
 
     def execute_command(
         self,
@@ -174,7 +212,7 @@ class TangleSandbox(Sandbox):
         start_line: int | None = None,
         end_line: int | None = None,
     ) -> str:
-        resolved = self._resolve_path(path)
+        resolved = self._fs_path(path)
         try:
             data = self._download_bytes(resolved, path, max_bytes=_MAX_DOWNLOAD_SIZE)
             content = data.decode("utf-8")
@@ -191,10 +229,10 @@ class TangleSandbox(Sandbox):
         return "\n".join(lines[start - 1 : end])
 
     def write_file(self, path: str, content: str, append: bool = False) -> None:
-        self._write_bytes(self._resolve_path(path), content.encode("utf-8"), append=append)
+        self._write_bytes(self._fs_path(path), content.encode("utf-8"), append=append)
 
     def update_file(self, path: str, content: bytes) -> None:
-        self._write_bytes(self._resolve_path(path), content, append=False)
+        self._write_bytes(self._fs_path(path), content, append=False)
 
     def _write_bytes(self, resolved: str, data: bytes, *, append: bool) -> None:
         box = self._require_open()
@@ -223,7 +261,7 @@ class TangleSandbox(Sandbox):
         allowed = VIRTUAL_PATH_PREFIX.lstrip("/")
         if stripped != allowed and not stripped.startswith(f"{allowed}/"):
             raise PermissionError(f"Access denied: path must be under '{VIRTUAL_PATH_PREFIX}': '{path}'")
-        return self._download_bytes(self._resolve_path(path), path, max_bytes=limit)
+        return self._download_bytes(self._fs_path(path), path, max_bytes=limit)
 
     def _download_bytes(self, resolved: str, display_path: str, *, max_bytes: int) -> bytes:
         box = self._require_open()
@@ -345,6 +383,13 @@ class TangleSandbox(Sandbox):
             if len(matches) > max_results:
                 return matches[:max_results], True
         return matches, output.truncated
+
+
+class _ProcessResult:
+    def __init__(self, *, exit_code: int, stdout: str, stderr: str) -> None:
+        self.exit_code = exit_code
+        self.stdout = stdout
+        self.stderr = stderr
 
 
 def _is_timeout(error: BaseException) -> bool:

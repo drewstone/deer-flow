@@ -30,7 +30,10 @@ class FakeTangleAPI:
         self.root = root
         self.sandboxes: dict[str, dict[str, Any]] = {}
         self.uploads: dict[str, dict[str, Any]] = {}
+        self.processes: dict[tuple[str, int], dict[str, Any]] = {}
+        self._next_pid = 100
         self.requests: list[tuple[str, str]] = []
+        self.spawn_bodies: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self.root.mkdir(parents=True, exist_ok=True)
 
@@ -77,7 +80,9 @@ class FakeTangleAPI:
         if sandbox is None or sandbox["status"] != "running":
             return httpx.Response(409, json={"code": "INVALID_STATE"})
         if request.method == "POST" and runtime_path == "/process/spawn":
-            return self._spawn(sandbox, request)
+            return self._spawn(sandbox_id, sandbox, request)
+        if runtime_path.startswith("/process/") and runtime_path != "/process/spawn":
+            return self._process(sandbox_id, runtime_path, request)
         if request.method == "POST" and runtime_path == "/files/read":
             return self._read(sandbox, request)
         if request.method == "POST" and runtime_path == "/files/write":
@@ -100,10 +105,10 @@ class FakeTangleAPI:
         decoded = unquote(remote)
         if not decoded.startswith("/"):
             decoded = f"{HOME}/{decoded}"
-        if decoded == "/mnt/user-data" or decoded.startswith("/mnt/user-data/"):
-            decoded = HOME + decoded[len("/mnt/user-data") :]
-        if decoded == "/mnt/skills" or decoded.startswith("/mnt/skills/"):
-            decoded = SKILLS + decoded[len("/mnt/skills") :]
+        # tangle-sandbox 0.2.1 file calls are limited to /home/agent. The
+        # provider must remap /mnt/user-data and /mnt/skills before it calls fs.
+        if decoded != HOME and not decoded.startswith(f"{HOME}/"):
+            raise PermissionError(decoded)
         relative = decoded.lstrip("/")
         target = (sandbox["fs"] / relative).resolve()
         root = sandbox["fs"].resolve()
@@ -111,8 +116,7 @@ class FakeTangleAPI:
             raise PermissionError(decoded)
         return target
 
-    def _spawn(self, sandbox: dict[str, Any], request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode() or "{}")
+    def _run_script(self, sandbox: dict[str, Any], body: dict[str, Any]) -> tuple[int, str]:
         args = body.get("args") or []
         script = args[1] if len(args) > 1 else ""
         env = os.environ.copy()
@@ -134,14 +138,72 @@ class FakeTangleAPI:
             exit_code = completed.returncode
         except subprocess.TimeoutExpired as exc:
             stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-            stdout = stdout.replace(host_skills, "/mnt/skills").replace(host_home, "/home/agent")
-            return httpx.Response(200, json={"success": True, "data": {"exitCode": 124, "stdout": stdout, "stderr": ""}})
+            exit_code = 124
         stdout = stdout.replace(host_skills, "/mnt/skills").replace(host_home, "/home/agent")
-        return httpx.Response(200, json={"success": True, "data": {"exitCode": exit_code, "stdout": stdout, "stderr": ""}})
+        return exit_code, stdout
+
+    def _spawn(self, sandbox_id: str, sandbox: dict[str, Any], request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode() or "{}")
+        self.spawn_bodies.append(body)
+        exit_code, stdout = self._run_script(sandbox, body)
+        if body.get("blocking", True):
+            return httpx.Response(200, json={"success": True, "data": {"exitCode": exit_code, "stdout": stdout, "stderr": ""}})
+        with self._lock:
+            self._next_pid += 1
+            pid = self._next_pid
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            self.processes[(sandbox_id, pid)] = {
+                "pid": pid,
+                "command": "bash",
+                "running": False,
+                "exitCode": exit_code,
+                "startedAt": now,
+                "exitedAt": now,
+                "stdout": stdout,
+            }
+        return httpx.Response(200, json={"success": True, "data": {"pid": pid, "command": "bash"}})
+
+    def _process(self, sandbox_id: str, runtime_path: str, request: httpx.Request) -> httpx.Response:
+        parts = runtime_path.strip("/").split("/")
+        if len(parts) < 2 or not parts[1].isdigit():
+            return httpx.Response(404, json={"code": "NOT_FOUND", "message": runtime_path})
+        pid = int(parts[1])
+        process = self.processes.get((sandbox_id, pid))
+        if process is None:
+            return httpx.Response(404, json={"code": "NOT_FOUND"})
+        if request.method == "GET" and len(parts) == 2:
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "pid": process["pid"],
+                        "command": process["command"],
+                        "running": process["running"],
+                        "exitCode": process["exitCode"],
+                        "startedAt": process["startedAt"],
+                        "exitedAt": process["exitedAt"],
+                    },
+                },
+            )
+        if request.method == "GET" and len(parts) == 3 and parts[2] == "logs":
+            stamp = 1
+            frames = [
+                f"event: stdout\ndata: {json.dumps({'data': process['stdout'], 'timestamp': stamp})}\n",
+                f"event: exit\ndata: {json.dumps({'timestamp': stamp, 'exitCode': process['exitCode']})}\n",
+            ]
+            return httpx.Response(200, content="\n".join(frames) + "\n", headers={"content-type": "text/event-stream"})
+        if request.method == "DELETE" and len(parts) == 2:
+            process["running"] = False
+            return httpx.Response(200, json={"success": True, "data": {}})
+        return httpx.Response(404, json={"code": "NOT_FOUND", "message": runtime_path})
 
     def _read(self, sandbox: dict[str, Any], request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode() or "{}")
-        target = self._host_path(sandbox, body["path"])
+        try:
+            target = self._host_path(sandbox, body["path"])
+        except PermissionError:
+            return httpx.Response(403, json={"code": "FORBIDDEN", "message": body["path"]})
         if not target.is_file():
             return httpx.Response(404, json={"code": "NOT_FOUND"})
         content = target.read_text(encoding="utf-8")
@@ -149,7 +211,10 @@ class FakeTangleAPI:
 
     def _write(self, sandbox: dict[str, Any], request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode() or "{}")
-        target = self._host_path(sandbox, body["path"])
+        try:
+            target = self._host_path(sandbox, body["path"])
+        except PermissionError:
+            return httpx.Response(403, json={"code": "FORBIDDEN", "message": body["path"]})
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(body.get("content") or "", encoding="utf-8")
         return httpx.Response(200, json={"success": True, "data": {}})
@@ -172,25 +237,37 @@ class FakeTangleAPI:
         }
 
     def _list(self, sandbox: dict[str, Any], encoded: str) -> httpx.Response:
-        target = self._host_path(sandbox, encoded)
+        try:
+            target = self._host_path(sandbox, encoded)
+        except PermissionError:
+            return httpx.Response(403, json={"code": "FORBIDDEN", "message": encoded})
         if not target.is_dir():
             return httpx.Response(404, json={"code": "NOT_FOUND"})
         entries = [self._info(child) for child in sorted(target.iterdir())]
         return httpx.Response(200, json={"success": True, "data": {"entries": entries}})
 
     def _stat(self, sandbox: dict[str, Any], encoded: str) -> httpx.Response:
-        target = self._host_path(sandbox, encoded)
+        try:
+            target = self._host_path(sandbox, encoded)
+        except PermissionError:
+            return httpx.Response(403, json={"code": "FORBIDDEN", "message": encoded})
         if not target.exists():
             return httpx.Response(404, json={"code": "NOT_FOUND"})
         return httpx.Response(200, json={"success": True, "data": self._info(target)})
 
     def _mkdir(self, sandbox: dict[str, Any], encoded: str) -> httpx.Response:
-        target = self._host_path(sandbox, encoded)
+        try:
+            target = self._host_path(sandbox, encoded)
+        except PermissionError:
+            return httpx.Response(403, json={"code": "FORBIDDEN", "message": encoded})
         target.mkdir(parents=True, exist_ok=True)
         return httpx.Response(200, json={"success": True, "data": {"created": True}})
 
     def _download(self, sandbox: dict[str, Any], encoded: str) -> httpx.Response:
-        target = self._host_path(sandbox, encoded)
+        try:
+            target = self._host_path(sandbox, encoded)
+        except PermissionError:
+            return httpx.Response(403, json={"code": "FORBIDDEN", "message": encoded})
         if not target.is_file():
             return httpx.Response(404, json={"code": "NOT_FOUND"})
         return httpx.Response(200, content=target.read_bytes())
@@ -213,7 +290,10 @@ class FakeTangleAPI:
             return httpx.Response(200, json={"success": True, "data": {}})
         if request.method == "POST" and tail == "commit":
             payload = b"".join(upload["parts"][i] for i in sorted(upload["parts"]))
-            target = self._host_path(sandbox, upload["path"])
+            try:
+                target = self._host_path(sandbox, upload["path"])
+            except PermissionError:
+                return httpx.Response(403, json={"code": "FORBIDDEN", "message": upload["path"]})
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(payload)
             digest = hashlib.sha256(payload).hexdigest()
